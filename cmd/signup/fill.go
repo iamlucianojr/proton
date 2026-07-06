@@ -2,6 +2,7 @@ package signup
 
 import (
 	"bufio"
+	"errors"
 	"fmt"
 	"os"
 	"os/exec"
@@ -19,23 +20,55 @@ type Clipboard interface {
 	Copy(text string) error
 }
 
+// LookPathFunc mirrors exec.LookPath. Injectable for tests.
+type LookPathFunc func(string) (string, error)
+
+// EnvFunc mirrors os.Getenv. Injectable for tests.
+type EnvFunc func(string) string
+
 // NewClipboard returns a platform-appropriate Clipboard implementation.
 func NewClipboard() (Clipboard, error) {
-	switch runtime.GOOS {
+	return pickClipboard(runtime.GOOS, os.Getenv, exec.LookPath)
+}
+
+// pickClipboard is the pure, testable core of NewClipboard.
+// goos is expected to be a runtime.GOOS value ("darwin", "linux", "windows", ...).
+func pickClipboard(goos string, env EnvFunc, lookPath LookPathFunc) (Clipboard, error) {
+	switch goos {
 	case "darwin":
 		return &execClipboard{cmd: "pbcopy"}, nil
+	case "windows":
+		return &execClipboard{cmd: "clip"}, nil
 	case "linux":
-		// Try xclip first, then xsel
-		if _, err := exec.LookPath("xclip"); err == nil {
-			return &execClipboard{cmd: "xclip", args: []string{"-selection", "clipboard"}}, nil
-		}
-		if _, err := exec.LookPath("xsel"); err == nil {
-			return &execClipboard{cmd: "xsel", args: []string{"--clipboard", "--input"}}, nil
-		}
-		return nil, fmt.Errorf("no clipboard tool found: install xclip or xsel")
+		return pickLinuxClipboard(env, lookPath)
 	default:
-		return nil, fmt.Errorf("clipboard not supported on %s (supported: darwin, linux)", runtime.GOOS)
+		return nil, fmt.Errorf("clipboard not supported on %s (supported: darwin, linux, windows)", goos)
 	}
+}
+
+// pickLinuxClipboard resolves the best clipboard tool for the current Linux
+// session. Preference order:
+//  1. WSL   -> clip.exe (talks to the Windows host clipboard)
+//  2. Wayland -> wl-copy (from wl-clipboard)
+//  3. X11   -> xclip, then xsel
+func pickLinuxClipboard(env EnvFunc, lookPath LookPathFunc) (Clipboard, error) {
+	if env("WSL_DISTRO_NAME") != "" {
+		if p, err := lookPath("clip.exe"); err == nil {
+			return &execClipboard{cmd: p}, nil
+		}
+	}
+	if env("WAYLAND_DISPLAY") != "" {
+		if _, err := lookPath("wl-copy"); err == nil {
+			return &execClipboard{cmd: "wl-copy"}, nil
+		}
+	}
+	if _, err := lookPath("xclip"); err == nil {
+		return &execClipboard{cmd: "xclip", args: []string{"-selection", "clipboard"}}, nil
+	}
+	if _, err := lookPath("xsel"); err == nil {
+		return &execClipboard{cmd: "xsel", args: []string{"--clipboard", "--input"}}, nil
+	}
+	return nil, errors.New("no clipboard tool found: install wl-clipboard (Wayland) or xclip/xsel (X11)")
 }
 
 // execClipboard implements Clipboard by piping to an external command.
@@ -79,11 +112,6 @@ func loadConfigFrom(path string) (*Config, error) {
 		return nil, fmt.Errorf("invalid YAML: %w", err)
 	}
 	return &cfg, nil
-}
-
-// loadConfig loads configuration from the default path.
-func loadConfig() (*Config, error) {
-	return loadConfigFrom(DefaultConfigPath)
 }
 
 // Fields returns all configuration fields as a slice.
@@ -131,6 +159,15 @@ func FillWithClipboard(fieldName, configPath string, clipboard Clipboard) error 
 }
 
 func fillSingleField(cfg *Config, fieldName string, clipboard Clipboard) error {
+	// When copying the password, print a strength summary to stderr so
+	// scripts that read stdout aren't disturbed but the user still sees
+	// a warning if the password is weak.
+	if fieldName == "password" && cfg.Password != "" {
+		report := Analyze(cfg.Password)
+		if report.Score != ScoreStrong {
+			FormatReport(os.Stderr, report)
+		}
+	}
 	value, ok := cfg.GetField(fieldName)
 	if !ok {
 		return fmt.Errorf("unknown field: %s (available: username, password, recovery_email, recovery_phone)", fieldName)
@@ -166,6 +203,28 @@ func fillInteractive(cfg *Config, clipboard Clipboard) error {
 
 	fmt.Println("── Step 2: Credentials ──")
 	copyFieldInteractive(scanner, "Username", cfg.Username, clipboard)
+
+	// Warn the user before we copy a weak or vulnerable password, so
+	// they can abort and edit account.yaml before pasting it into the
+	// signup form. We keep the check next to the copy so it's always
+	// in sync.
+	if cfg.Password != "" {
+		report := Analyze(cfg.Password)
+		if report.Score != ScoreStrong {
+			fmt.Println()
+			FormatReport(os.Stdout, report)
+			if report.Score == ScoreVulnerable {
+				fmt.Print("Continue anyway? [y/N] ")
+				scanner.Scan()
+				ans := strings.TrimSpace(strings.ToLower(scanner.Text()))
+				if ans != "y" && ans != "yes" {
+					fmt.Println("Aborted. Edit account.yaml and re-run 'proton signup fill'.")
+					return nil
+				}
+			}
+			fmt.Println()
+		}
+	}
 	copyFieldInteractive(scanner, "Password", cfg.Password, clipboard)
 	fmt.Println()
 
